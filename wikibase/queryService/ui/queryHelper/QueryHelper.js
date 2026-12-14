@@ -15,7 +15,25 @@ wikibase.queryService.ui.queryHelper.QueryHelper = ( function ( $, wikibase, _ )
 		TABLE_OPTIONS = {
 			formatNoMatches: function () {
 			}
-		};
+		},
+		PROV_WAS_DERIVED_FROM = 'http://www.w3.org/ns/prov#wasDerivedFrom';
+
+	/**
+	 * @param {string} prefix Wikibase namespace prefix, e.g. 'wdt'
+	 * @param {string} id entity ID, e.g. 'P31'
+	 * @return {string} full URI
+	 */
+	function getUri( prefix, id ) {
+		return wikibase.queryService.RdfNamespaces.getUri( prefix, id );
+	}
+
+	/**
+	 * @param {*} uri
+	 * @return {{prefix: string, id: string}|null}
+	 */
+	function parsePropertyUri( uri ) {
+		return wikibase.queryService.RdfNamespaces.parsePropertyUri( uri );
+	}
 
 	/**
 	 * A visual SPARQL editor for the Wikibase query service
@@ -71,6 +89,12 @@ wikibase.queryService.ui.queryHelper.QueryHelper = ( function ( $, wikibase, _ )
 	 * @private
 	 */
 	SELF.prototype._isSimpleMode = false;
+
+	/**
+	 * @property {jQuery}
+	 * @private
+	 */
+	SELF.prototype._$element = null;
 
 	/**
 	 * Set the SPARQL query string
@@ -138,6 +162,8 @@ wikibase.queryService.ui.queryHelper.QueryHelper = ( function ( $, wikibase, _ )
 		var template = wikibase.queryService.ui.queryHelper.QueryTemplate.parse( this._query ),
 			self = this,
 			bindings = this._query.getBindings();
+
+		this._$element = $element;
 
 		if ( template !== null ) {
 			try {
@@ -294,14 +320,14 @@ wikibase.queryService.ui.queryHelper.QueryHelper = ( function ( $, wikibase, _ )
 		// SelectorBox
 		var self = this;
 		this._selectorBox.add( $button, null, function ( id, name, propertyId ) {
-			var entity = 'http://www.wikidata.org/entity/' + id;// FIXME technical debt
+			var entity = getUri( 'wd', id );
 
 			var variable = self._query.getBoundVariables().shift();
 			if ( !variable ) {
 				variable = wikibase.queryService.VariableNames.makeVariableName( name );
 			}
 
-			var prop = 'http://www.wikidata.org/prop/direct/' + ( propertyId || 'P31' );// FIXME technical debt
+			var prop = getUri( 'wdt', propertyId || 'P31' );
 			var triple = self._query.addTriple( variable, prop, entity, false );
 			if ( !self._query.hasVariable( variable ) ) {
 				self._query.addVariable( variable );
@@ -336,7 +362,7 @@ wikibase.queryService.ui.queryHelper.QueryHelper = ( function ( $, wikibase, _ )
 		// SelectorBox
 		var self = this;
 		this._selectorBox.add( $button, null, function ( id, name ) {
-			var prop = 'http://www.wikidata.org/prop/direct/' + id;// FIXME technical debt
+			var prop = getUri( 'wdt', id );
 
 			var subject = self._query.getBoundVariables().shift() || '?item';
 			var variable2 = wikibase.queryService.VariableNames.makeVariableName( name );
@@ -377,6 +403,10 @@ wikibase.queryService.ui.queryHelper.QueryHelper = ( function ( $, wikibase, _ )
 			return true;
 		}
 
+		if ( this._isStatementPartLink( triple ) ) {
+			return true;
+		}
+
 		if ( this._isSimpleMode && this._isInShowSection( triple ) &&
 				( this._query.hasVariable( triple.object ) === false &&
 						this._query.hasVariable( triple.object + 'Label' ) === false &&
@@ -408,7 +438,12 @@ wikibase.queryService.ui.queryHelper.QueryHelper = ( function ( $, wikibase, _ )
 	SELF.prototype._getTripleHtml = function ( triple ) {
 		var self = this,
 			$triple = $( '<tr>' ),
-			bindings = this._query.getBindings();
+			bindings = this._query.getBindings(),
+			role = this._getTripleRole( triple.triple );
+
+		if ( role === 'qualifier' || role === 'reference' ) {
+			$triple.addClass( 'query-helper-row-' + role );
+		}
 
 		$.each( triple.triple, function ( k, entity ) {
 			if ( self._isVariable( entity ) && bindings[entity] &&
@@ -428,7 +463,11 @@ wikibase.queryService.ui.queryHelper.QueryHelper = ( function ( $, wikibase, _ )
 			if ( entity.type && entity.type === 'path' ) {
 				$triple.append( $( '<td>' ).append( self._getTripleEntityPathHtml( entity, triple, k ) ), ' ' );
 			} else {
-				$triple.append( $( '<td>' ).append( self._getTripleEntityHtml( entity, triple, k ) ), ' ' );
+				var $cell = $( '<td>' ).append( self._getTripleEntityHtml( entity, triple, k ) );
+				if ( k === 'predicate' && ( role === 'qualifier' || role === 'reference' ) ) {
+					$cell.prepend( self._getRoleLabel( role ), ' ' );
+				}
+				$triple.append( $cell, ' ' );
 			}
 		} );
 
@@ -439,9 +478,22 @@ wikibase.queryService.ui.queryHelper.QueryHelper = ( function ( $, wikibase, _ )
 	 * @private
 	 */
 	SELF.prototype._getTripleHtmlToolbar = function ( $triple, triple ) {
-		var self = this;
+		var self = this,
+			role = this._getTripleRole( triple.triple ),
+			$qualifier = null,
+			$reference = null;
+
+		if ( this._canAddStatementParts( triple.triple ) ) {
+			$qualifier = this._createStatementPartButton( triple.triple, 'qualifier' );
+			$reference = this._createStatementPartButton( triple.triple, 'reference' );
+		}
 
 		var $delete = $( '<a href="#">' ).addClass( 'fa fa-trash-o' ).click( function () {
+			if ( role === 'statement' || role === 'qualifier' || role === 'reference' ) {
+				self._removeStatementPart( triple.triple, role );
+				return false;
+			}
+
 			var variables = _.compact( triple.triple ).filter( function ( v ) {
 					return typeof v === 'string' && v.startsWith( '?' );
 				} ),
@@ -471,7 +523,210 @@ wikibase.queryService.ui.queryHelper.QueryHelper = ( function ( $, wikibase, _ )
 			title: wikibase.queryService.ui.i18n.getMessage( 'wdqs-ve-add-label-title' )
 		} );
 
-		return $( '<td class="toolbar">' ).append( $label, $delete );
+		return $( '<td class="toolbar">' ).append( $qualifier, $reference, $label, $delete );
+	};
+
+	/**
+	 * @private
+	 * @param {Object} triple raw triple
+	 * @return {string|null} 'direct' (wdt:), 'statement' (ps:), 'qualifier' (pq:), 'reference' (pr:) or null
+	 */
+	SELF.prototype._getTripleRole = function ( triple ) {
+		var property = parsePropertyUri( triple.predicate );
+
+		if ( !property ) {
+			return null;
+		}
+
+		return {
+			wdt: 'direct',
+			ps: 'statement',
+			pq: 'qualifier',
+			pr: 'reference'
+		}[ property.prefix ] || null;
+	};
+
+	/**
+	 * Whether the triple only links an item to a statement node shown in another row
+	 * ("?item p:Pxx ?statement" with "?statement ps:Pxx ?value")
+	 * or a statement to its reference node ("?statement prov:wasDerivedFrom ?reference").
+	 *
+	 * @private
+	 * @param {Object} triple raw triple
+	 * @return {boolean}
+	 */
+	SELF.prototype._isStatementPartLink = function ( triple ) {
+		var property = parsePropertyUri( triple.predicate ),
+			self = this;
+
+		if ( triple.predicate === PROV_WAS_DERIVED_FROM ) {
+			return true;
+		}
+
+		if ( !property || property.prefix !== 'p' || !this._isVariable( triple.object ) ) {
+			return false;
+		}
+
+		return this._triples.some( function ( t ) {
+			return t.triple.subject === triple.object && self._getTripleRole( t.triple ) === 'statement';
+		} );
+	};
+
+	/**
+	 * Whether qualifiers and references can be added for the statement of the triple,
+	 * i.e. it is a "?item wdt:Pxx ?value" or "?statement ps:Pxx ?value" triple of the show section.
+	 *
+	 * @private
+	 * @param {Object} triple raw triple
+	 * @return {boolean}
+	 */
+	SELF.prototype._canAddStatementParts = function ( triple ) {
+		var role = this._getTripleRole( triple );
+
+		return ( role === 'direct' || role === 'statement' ) &&
+			this._isVariable( triple.subject ) &&
+			this._isVariable( triple.object ) &&
+			this._isInShowSection( triple );
+	};
+
+	/**
+	 * @private
+	 * @param {string} role 'qualifier' or 'reference'
+	 * @return {jQuery}
+	 */
+	SELF.prototype._getRoleLabel = function ( role ) {
+		return $( '<span>' )
+			.addClass( 'query-helper-role' )
+			.append(
+				$( '<span>' ).addClass( 'fa fa-level-up fa-rotate-90' ).attr( 'aria-hidden', 'true' ),
+				' ',
+				this._i18nSpan( 'wdqs-ve-' + role, role === 'qualifier' ? 'Qualifier' : 'Reference' )
+			);
+	};
+
+	/**
+	 * Create a button that lets the user select a qualifier or reference property
+	 * of the statement of the given triple.
+	 *
+	 * @private
+	 * @param {Object} triple raw "?item wdt:Pxx ?value" or "?statement ps:Pxx ?value" triple
+	 * @param {string} kind 'qualifier' or 'reference'
+	 * @return {jQuery}
+	 */
+	SELF.prototype._createStatementPartButton = function ( triple, kind ) {
+		var self = this,
+			property = parsePropertyUri( triple.predicate ),
+			$button = $( '<a href="#">' )
+				.addClass( 'query-helper-add-' + kind )
+				.attr( { 'data-type': 'property', 'data-auto_open': true } )
+				.data( 'suggest', kind )
+				.data( 'property', property.id )
+				.append( $( '<span>' )
+					.addClass( kind === 'qualifier' ? 'fa fa-list-ul' : 'fa fa-book' )
+					.attr( 'aria-hidden', 'true' ) )
+				.tooltip( {
+					title: wikibase.queryService.ui.i18n.getMessage(
+						'wdqs-ve-add-' + kind + '-title',
+						kind === 'qualifier' ? 'Show a qualifier of this statement' : 'Show a reference of this statement'
+					)
+				} );
+
+		this._selectorBox.add( $button, null, function ( id, name ) {
+			self._addStatementPart( triple, kind, id, name );
+		} );
+
+		return $button;
+	};
+
+	/**
+	 * Show a qualifier or reference property of the statement of the given triple.
+	 * A "?item wdt:Pxx ?value" triple is converted to the statement form first.
+	 *
+	 * @private
+	 * @param {Object} triple raw "?item wdt:Pxx ?value" or "?statement ps:Pxx ?value" triple
+	 * @param {string} kind 'qualifier' or 'reference'
+	 * @param {string} propertyId e.g. 'P47'
+	 * @param {string} [name] label of the property
+	 */
+	SELF.prototype._addStatementPart = function ( triple, kind, propertyId, name ) {
+		var query = this._query,
+			baseName = triple.object.replace( /^\?/, '' ),
+			variable,
+			newTriple;
+
+		if ( !/^P\d+$/.test( propertyId ) ) {
+			return;
+		}
+
+		if ( !query.getStatementVariable( triple ) &&
+			!query.convertToStatementForm( triple, query.createUniqueVariable( baseName + '_statement' ) )
+		) {
+			return;
+		}
+
+		if ( kind === 'qualifier' ) {
+			variable = query.createUniqueVariable( baseName + '_' + ( name || propertyId ) );
+			newTriple = query.addQualifier( triple, propertyId, variable );
+		} else {
+			variable = query.createUniqueVariable( baseName + '_ref_' + ( name || propertyId ) );
+			newTriple = query.addReference( triple, propertyId, variable,
+				query.createUniqueVariable( baseName + '_ref' ) );
+		}
+
+		if ( !newTriple ) {
+			return;
+		}
+
+		query.addVariable( variable );
+		this._addLabelVariableAfterItemColumn( propertyId, { triple: newTriple } );
+
+		this._notifyChange();
+		this._redraw();
+	};
+
+	/**
+	 * Remove a statement (with all its qualifiers and references), a qualifier or a reference property.
+	 *
+	 * @private
+	 * @param {Object} triple raw triple
+	 * @param {string} role 'statement', 'qualifier' or 'reference'
+	 */
+	SELF.prototype._removeStatementPart = function ( triple, role ) {
+		var removed;
+
+		if ( role === 'statement' ) {
+			removed = this._query.removeTriplesCascading( [], [ this._query.getStatementVariable( triple ) ] );
+		} else {
+			removed = this._query.removeTriplesCascading( [ triple ] );
+		}
+
+		this._query.cleanupVariables( removed.concat( removed.map( function ( v ) {
+			return v + 'Label';
+		} ) ) );
+
+		this._notifyChange();
+		this._redraw();
+	};
+
+	/**
+	 * @private
+	 */
+	SELF.prototype._notifyChange = function () {
+		if ( this._changeListener ) {
+			this._changeListener( this );
+		}
+	};
+
+	/**
+	 * Draw the query helper again after the structure of the query has changed.
+	 *
+	 * @private
+	 */
+	SELF.prototype._redraw = function () {
+		if ( this._$element ) {
+			$( '.tooltip' ).remove();
+			this.draw( this._$element );
+		}
 	};
 
 	/**
@@ -583,6 +838,9 @@ wikibase.queryService.ui.queryHelper.QueryHelper = ( function ( $, wikibase, _ )
 
 				if ( !self._isVariable( triple.triple[key] ) ) {
 					triple.triple[key] = newEntity;
+					if ( key === 'predicate' ) {
+						self._query.syncStatementLink( triple.triple );
+					}
 				} else {
 					self._query.getBindings()[triple.triple[key]].expression = newEntity;
 				}

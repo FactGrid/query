@@ -14,6 +14,11 @@ wikibase.queryService.api.UrlShortener = ( function ( $ ) {
 		'tinyurl': function ( url ) {
 			return this._getTinyUrl( url );
 		},
+		// TinyURL through a same-origin proxy (see deploy/factgrid-tools/nginx-sparql.conf):
+		// TinyURL no longer allows being shown in an iframe and does not allow CORS requests.
+		'tinyurl-proxy': function ( url ) {
+			return this._getTinyUrlViaProxy( url );
+		},
 		// WMF production shortener, lives on Meta wiki
 		'wmf': function ( url ) {
 			return this._getWikiShort( url, 'meta.wikimedia.org' );
@@ -33,9 +38,17 @@ wikibase.queryService.api.UrlShortener = ( function ( $ ) {
 	 * @author Stanislav Malyshev
 	 * @constructor
 	 */
-	function SELF( serviceType ) {
+	function SELF( serviceType, proxyUri ) {
 		this._service = SERVICE_PROVIDERS[serviceType] || this._badService;
+		this._proxyUri = proxyUri || 'shorten';
 	}
+
+	/**
+	 * URI of the proxy for the 'tinyurl-proxy' service; called with ?url=<url to shorten>.
+	 * @type {string}
+	 * @private
+	 */
+	SELF.prototype._proxyUri = null;
 
 	/**
 	 * Escape text to be used as HTML content (not safe for attributes).
@@ -92,6 +105,37 @@ wikibase.queryService.api.UrlShortener = ( function ( $ ) {
 			'referrerpolicy="origin" ' +
 			'sandbox="" ' +
 			'></iframe>';
+	};
+
+	/**
+	 * @param {string} url
+	 * @return {jQuery.Promise} resolved with the element to display
+	 */
+	SELF.prototype._getTinyUrlViaProxy = function ( url ) {
+		var deferred = $.Deferred();
+
+		$.ajax( {
+			url: this._proxyUri,
+			data: { url: url },
+			dataType: 'text',
+			timeout: 15000
+		} ).done( function ( text ) {
+			var shortUrl = String( text ).trim();
+			if ( /^https:\/\/tinyurl\.com\/[A-Za-z0-9_-]+$/.test( shortUrl ) ) {
+				deferred.resolve( $( '<input>' )
+					.attr( { type: 'text', readonly: 'readonly', 'class': 'shortUrl form-control' } )
+					.val( shortUrl )
+					.on( 'focus click', function () {
+						this.select();
+					} ) );
+			} else {
+				deferred.resolve( wikibase.queryService.ui.i18n.getMessage( 'wdqs-app-urlshortener-failed', 'URL shortening failed' ) );
+			}
+		} ).fail( function () {
+			deferred.resolve( wikibase.queryService.ui.i18n.getMessage( 'wdqs-app-urlshortener-failed', 'URL shortening failed' ) );
+		} );
+
+		return deferred.promise();
 	};
 
 	/** @return {string} HTML */

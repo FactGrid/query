@@ -41,6 +41,13 @@
 			} );
 		}
 
+		if ( config.rdfBaseUri ) {
+			wikibase.queryService.RdfNamespaces.setBaseUri( config.rdfBaseUri );
+		}
+		if ( config.prefixes ) {
+			wikibase.queryService.RdfNamespaces.addPrefixes( config.prefixes );
+		}
+
 		var lang = Cookies.get( 'lang' ) ? Cookies.get( 'lang' ) : config.language,
 			api = new wikibase.queryService.api.Wikibase( config.api.wikibase.uri, lang ),
 			sparqlApi = new wikibase.queryService.api.Sparql( config.api.sparql.uri, lang ),
@@ -49,7 +56,7 @@
 				config.api.examples
 			),
 			codeSamplesApi = null,
-			shortenApi = new wikibase.queryService.api.UrlShortener( config.api.urlShortener ),
+			shortenApi = new wikibase.queryService.api.UrlShortener( config.api.urlShortener, config.api.urlShortenerProxy ),
 			resultView = new wikibase.queryService.ui.ResultView(
 				sparqlApi,
 				querySamplesApi,

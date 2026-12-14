@@ -1,0 +1,22 @@
+{
+	"api": {
+		"sparql": {
+			"uri": "https://database.factgrid.de/sparql"
+		},
+		"wikibase": {
+			"uri": "https://database.factgrid.de/w/api.php"
+		},
+		"urlShortener": "tinyurl"
+	},
+	"rdfBaseUri": "https://database.factgrid.de/",
+	"brand": {
+		"title": "FactGrid Query",
+		"logo": "https://database.factgrid.de/query/factgrid.png",
+		"favicon": "https://database.factgrid.de/query/favicon.ico",
+		"copyrightUrl": "https://www.wikidata.org/wiki/Wikidata:SPARQL_query_service/Copyright"
+	},
+	"location": {
+		"root": "https://database.factgrid.de/query/",
+		"index": "https://database.factgrid.de/query/index.html"
+	}
+}

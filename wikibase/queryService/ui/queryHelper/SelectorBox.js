@@ -382,7 +382,7 @@ wikibase.queryService.ui.queryHelper.SelectorBox = ( function ( $, wikibase ) {
 					data = $element.data( 'items' ),
 					propertyId = data && data[id] && data[id].propertyId || null;
 
-				if ( propertyId ) {
+				if ( propertyId || $element.data( 'type' ) === 'property' ) {
 					listener( id, text, propertyId );
 				} else {
 					self._suggestPropertyId( id ).always( function ( propertyId ) {
@@ -497,11 +497,15 @@ wikibase.queryService.ui.queryHelper.SelectorBox = ( function ( $, wikibase ) {
 	SELF.prototype._createLookupService = function ( $element, triple ) {
 		var self = this,
 			type = $element.data( 'type' ),
-			sparql = $element.data( 'sparql' );
+			sparql = $element.data( 'sparql' ),
+			context = {
+				suggest: $element.data( 'suggest' ) || null,
+				property: $element.data( 'property' ) || null
+			};
 
 		return function ( params, success, failure ) {
 			$.when(
-				self._searchEntitiesSparql( params.data.term, type, triple, sparql ),
+				self._searchEntitiesSparql( params.data.term, type, triple, sparql, context ),
 				self._searchEntities( params.data.term, type )
 			).done( function ( r1, r2 ) {
 
@@ -613,7 +617,11 @@ wikibase.queryService.ui.queryHelper.SelectorBox = ( function ( $, wikibase ) {
 	/**
 	 * @private
 	 */
-	SELF.prototype._searchEntitiesSparqlCreateQuery = function ( term, type, triple, sparql ) {
+	SELF.prototype._searchEntitiesSparqlCreateQuery = function ( term, type, triple, sparql, context ) {
+
+		if ( context && context.suggest && context.property ) {
+			return this._createStatementPartSuggestionQuery( context.suggest, context.property, term );
+		}
 
 		var query = this._getSparqlTemplate( term, type, triple, sparql );
 
@@ -642,12 +650,64 @@ wikibase.queryService.ui.queryHelper.SelectorBox = ( function ( $, wikibase ) {
 	};
 
 	/**
+	 * Create a query for properties that are used as qualifiers or in references
+	 * of statements of the given property, most frequently used first.
+	 *
+	 * @private
+	 * @param {string} kind 'qualifier' or 'reference'
+	 * @param {string} propertyId ID of the statement's main property, e.g. 'P77'
+	 * @param {string} [term] only return properties whose label contains this term
+	 * @return {string|null}
+	 */
+	SELF.prototype._createStatementPartSuggestionQuery = function ( kind, propertyId, term ) {
+		var ns = wikibase.queryService.RdfNamespaces,
+			language = ( $.i18n && $.i18n().locale ) || 'en',
+			partNamespace = ns.getNamespace( kind === 'reference' ? 'pr' : 'pq' ),
+			entityNamespace = ns.getNamespace( 'wd' ),
+			partPattern = kind === 'reference' ?
+				'?statement <' + ns.getNamespace( 'prov' ) + 'wasDerivedFrom> ?reference . ?reference ?predicate ?value .' :
+				'?statement ?predicate ?value .',
+			termFilter = '';
+
+		if ( !/^P\d+$/.test( propertyId ) || !/^[A-Za-z-]+$/.test( language ) ) {
+			return null;
+		}
+
+		if ( term && term.trim() !== '' ) {
+			termFilter = 'FILTER( CONTAINS( LCASE( STR( ?label ) ), LCASE( "' +
+				term.trim().replace( /\\/g, '\\\\' ).replace( /"/g, '\\"' ).replace( /[\r\n]/g, ' ' ) +
+				'" ) ) )\n';
+		}
+
+		// The statements are sampled in a sub-query with the optimizer disabled,
+		// so that only the predicates of the sampled statements are scanned.
+		return 'SELECT ?id ?label ?description (?count AS ?rank) WITH {\n' +
+			'  SELECT ?predicate (COUNT(*) AS ?count) WHERE {\n' +
+			'    <http://www.bigdata.com/queryHints#SubQuery> <http://www.bigdata.com/queryHints#optimizer> "None" .\n' +
+			'    { SELECT ?statement WHERE { ?statement <' + ns.getUri( 'ps', propertyId ) + '> ?mainValue . } LIMIT 2000 }\n' +
+			'    ' + partPattern + '\n' +
+			'    FILTER( STRSTARTS( STR( ?predicate ), "' + partNamespace + 'P" ) )\n' +
+			'  } GROUP BY ?predicate\n' +
+			'} AS %predicates WHERE {\n' +
+			'  INCLUDE %predicates .\n' +
+			'  BIND( IRI( CONCAT( "' + entityNamespace + '", STRAFTER( STR( ?predicate ), "' + partNamespace + '" ) ) ) AS ?id )\n' +
+			'  OPTIONAL { ?id <http://www.w3.org/2000/01/rdf-schema#label> ?labelUser . FILTER( LANG( ?labelUser ) = "' + language + '" ) }\n' +
+			'  OPTIONAL { ?id <http://www.w3.org/2000/01/rdf-schema#label> ?labelEn . FILTER( LANG( ?labelEn ) = "en" ) }\n' +
+			'  OPTIONAL { ?id <http://schema.org/description> ?descriptionUser . FILTER( LANG( ?descriptionUser ) = "' + language + '" ) }\n' +
+			'  OPTIONAL { ?id <http://schema.org/description> ?descriptionEn . FILTER( LANG( ?descriptionEn ) = "en" ) }\n' +
+			'  BIND( COALESCE( ?labelUser, ?labelEn, STRAFTER( STR( ?id ), "' + entityNamespace + '" ) ) AS ?label )\n' +
+			'  BIND( COALESCE( ?descriptionUser, ?descriptionEn, "" ) AS ?description )\n' +
+			'  ' + termFilter +
+			'} ORDER BY DESC( ?count ) LIMIT 100';
+	};
+
+	/**
 	 * @private
 	 */
-	SELF.prototype._searchEntitiesSparql = function ( term, type, triple, sparql ) {
+	SELF.prototype._searchEntitiesSparql = function ( term, type, triple, sparql, context ) {
 		var deferred = $.Deferred();
 
-		var query = this._searchEntitiesSparqlCreateQuery( term, type, triple, sparql );
+		var query = this._searchEntitiesSparqlCreateQuery( term, type, triple, sparql, context );
 		if ( !query ) {
 			return deferred.resolve( [] ).promise();
 		}

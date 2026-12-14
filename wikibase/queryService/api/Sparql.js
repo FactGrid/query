@@ -17,7 +17,13 @@ wikibase.queryService.api.Sparql = ( function ( $ ) {
 			'java.util.concurrent.TimeoutException': ERROR_CODES.TIMEOUT,
 			'MalformedQueryException: ': ERROR_CODES.MALFORMED
 		},
-		DEFAULT_LANGUAGE = 'en';
+		DEFAULT_LANGUAGE = 'en',
+		DATATYPE_DATETIME = 'http://www.w3.org/2001/XMLSchema#dateTime',
+		DATATYPE_INTEGER = 'http://www.w3.org/2001/XMLSchema#integer',
+		DATATYPE_WKT = 'http://www.opengis.net/ont/geosparql#wktLiteral',
+		CALENDAR_JULIAN = 'http://www.wikidata.org/entity/Q1985786',
+		GLOBE_EARTH = 'http://www.wikidata.org/entity/Q2',
+		PRECISION_DAY = 11;
 
 	/**
 	 * SPARQL API for the Wikibase query service
@@ -88,6 +94,12 @@ wikibase.queryService.api.Sparql = ( function ( $ ) {
 	 * @private
 	 */
 	SELF.prototype._language = null;
+
+	/**
+	 * @property {wikibase.queryService.ui.resultBrowser.helper.FormatterHelper}
+	 * @private
+	 */
+	SELF.prototype._formatterHelper = null;
 
 	/**
 	 * Submit a query to the API
@@ -283,28 +295,198 @@ wikibase.queryService.api.Sparql = ( function ( $ ) {
 	};
 
 	/**
-	 * Process SPARQL query result.
+	 * Get the URI of the SPARQL endpoint
 	 *
-	 * @param {Object} data
-	 * @param {Function} rowHandler
-	 * @param {*} context
-	 * @private
-	 * @return {*} The provided context, modified by the rowHandler.
+	 * @return {string}
 	 */
-	SELF.prototype._processData = function ( data, rowHandler, context ) {
-		var results = data.results.bindings.length;
-		for ( var i = 0; i < results; i++ ) {
-			var rowBindings = {};
-			for ( var j = 0; j < data.head.vars.length; j++ ) {
-				if ( data.head.vars[j] in data.results.bindings[i] ) {
-					rowBindings[data.head.vars[j]] = data.results.bindings[i][data.head.vars[j]];
-				} else {
-					rowBindings[data.head.vars[j]] = undefined;
-				}
+	SELF.prototype.getServiceUri = function () {
+		return this._serviceUri;
+	};
+
+	/**
+	 * Get the columns of a download: one for each result variable, and after each variable with
+	 * Wikibase time values two more for their precision and calendar model, e.g. "date",
+	 * "date_precision", "date_calendar". These come from the TimeValueResolver (cell.wikibaseTime);
+	 * if it found none for a variable, the two columns are left out.
+	 *
+	 * @private
+	 * @param {Object} data SPARQL JSON result
+	 * @return {{name: string, variable: string, part: string}[]} part is 'value', 'precision' or 'calendar'
+	 */
+	SELF.prototype._getExportColumns = function ( data ) {
+		var names = data.head.vars.slice(),
+			columns = [];
+
+		function uniqueName( name ) {
+			var unique = name,
+				i = 2;
+
+			while ( names.indexOf( unique ) !== -1 ) {
+				unique = name + i;
+				i++;
 			}
-			context = rowHandler( rowBindings, context );
+			names.push( unique );
+
+			return unique;
 		}
-		return context;
+
+		data.head.vars.forEach( function ( variable ) {
+			columns.push( { name: variable, variable: variable, part: 'value' } );
+
+			if ( data.results.bindings.some( function ( row ) {
+				return row[ variable ] && row[ variable ].wikibaseTime;
+			} ) ) {
+				columns.push( { name: uniqueName( variable + '_precision' ), variable: variable, part: 'precision' } );
+				columns.push( { name: uniqueName( variable + '_calendar' ), variable: variable, part: 'calendar' } );
+			}
+		} );
+
+		return columns;
+	};
+
+	/**
+	 * Get the binding of a download column in a result row. Precision and calendar model are given
+	 * like wikibase:timePrecision and wikibase:timeCalendarModel, as an integer literal and a URI.
+	 *
+	 * @private
+	 * @param {Object} row
+	 * @param {Object} column as returned by _getExportColumns()
+	 * @return {Object|undefined}
+	 */
+	SELF.prototype._getExportBinding = function ( row, column ) {
+		var binding = row[ column.variable ],
+			time = binding && binding.wikibaseTime;
+
+		switch ( column.part ) {
+			case 'value':
+				return binding;
+			case 'precision':
+				return time && typeof time.precision === 'number' && !isNaN( time.precision ) ?
+					{ type: 'literal', datatype: DATATYPE_INTEGER, value: String( time.precision ) } :
+					undefined;
+			case 'calendar':
+				return time && time.calendar ? { type: 'uri', value: time.calendar } : undefined;
+		}
+
+		return undefined;
+	};
+
+	/**
+	 * Get the value of a download column for the simple formats (CSV, JSON, simple TSV, HTML).
+	 * Unlike the SPARQL formats, these give Julian dates in the Julian calendar, matching the
+	 * calendar column, and WKT points as "latitude, longitude".
+	 *
+	 * @private
+	 * @param {Object} row
+	 * @param {Object} column as returned by _getExportColumns()
+	 * @return {string|undefined}
+	 */
+	SELF.prototype._getSimpleExportValue = function ( row, column ) {
+		var binding = this._getExportBinding( row, column );
+
+		if ( !binding ) {
+			return undefined;
+		}
+
+		if ( column.part === 'value' && binding.type === 'literal' ) {
+			if ( binding.datatype === DATATYPE_DATETIME && binding.wikibaseTime ) {
+				return this._toCalendarModel( binding.value, binding.wikibaseTime );
+			}
+			if ( binding.datatype === DATATYPE_WKT ) {
+				return this._toLatitudeLongitude( binding.value );
+			}
+		}
+
+		return binding.value;
+	};
+
+	/**
+	 * Give a time value in its calendar model. The query service converts Julian dates
+	 * with a precision of day or better to the Gregorian calendar; they are converted back,
+	 * so that the date is the one entered in the Julian calendar.
+	 *
+	 * @private
+	 * @param {string} dateTime xsd:dateTime value as returned by the query service, e.g. "1750-03-14T00:00:00Z"
+	 * @param {{precision: number, calendar: string|null}} time
+	 * @return {string} e.g. "1750-03-03T00:00:00Z" for a Julian date
+	 */
+	SELF.prototype._toCalendarModel = function ( dateTime, time ) {
+		var match = /^([+-]?)(\d+)-(\d{2})-(\d{2})(.*)$/.exec( dateTime ),
+			isDayOrBetter = time.precision >= PRECISION_DAY,
+			julian,
+			year;
+
+		if ( !match || time.calendar !== CALENDAR_JULIAN || !isDayOrBetter ) {
+			return dateTime;
+		}
+
+		julian = this._getFormatterHelper().gregorianToJulian(
+			( match[ 1 ] === '-' ? -1 : 1 ) * parseInt( match[ 2 ], 10 ),
+			parseInt( match[ 3 ], 10 ),
+			parseInt( match[ 4 ], 10 )
+		);
+		year = String( Math.abs( julian.year ) );
+
+		return ( julian.year < 0 ? '-' : match[ 1 ].replace( '-', '' ) ) +
+			'0000'.slice( year.length ) + year + '-' +
+			( '0' + julian.month ).slice( -2 ) + '-' +
+			( '0' + julian.day ).slice( -2 ) +
+			match[ 5 ];
+	};
+
+	/**
+	 * @private
+	 * @param {string} wkt WKT literal, e.g. "Point(13.38 52.52)" (longitude latitude)
+	 * @return {string} e.g. "52.52, 13.38", followed by the globe if it is not Earth;
+	 *  the WKT literal itself if it is not a point
+	 */
+	SELF.prototype._toLatitudeLongitude = function ( wkt ) {
+		var point = this._getFormatterHelper().parseWktPoint( wkt );
+
+		if ( !point ) {
+			return wkt;
+		}
+
+		return point.latitude + ', ' + point.longitude +
+			( point.globe && point.globe !== GLOBE_EARTH ? ' (' + point.globe + ')' : '' );
+	};
+
+	/**
+	 * @private
+	 * @return {wikibase.queryService.ui.resultBrowser.helper.FormatterHelper}
+	 */
+	SELF.prototype._getFormatterHelper = function () {
+		if ( !this._formatterHelper ) {
+			this._formatterHelper = new wikibase.queryService.ui.resultBrowser.helper.FormatterHelper();
+		}
+
+		return this._formatterHelper;
+	};
+
+	/**
+	 * Get the result as a table of simple values, with a header row.
+	 *
+	 * @private
+	 * @param {string} separator
+	 * @param {Function} encode function( string ) returning the encoded value
+	 * @return {string}
+	 */
+	SELF.prototype._getSimpleTable = function ( separator, encode ) {
+		var self = this,
+			data = this._rawData,
+			columns = this._getExportColumns( data ),
+			output = columns.map( function ( column ) {
+				return encode( column.name );
+			} ).join( separator ) + '\n';
+
+		data.results.bindings.forEach( function ( row ) {
+			output += columns.map( function ( column ) {
+				var value = self._getSimpleExportValue( row, column );
+				return value === undefined ? '' : encode( value );
+			} ).join( separator ) + '\n';
+		} );
+
+		return output;
 	};
 
 	/**
@@ -336,31 +518,7 @@ wikibase.queryService.api.Sparql = ( function ( $ ) {
 	 * @return {string} csv
 	 */
 	SELF.prototype.getResultAsCsv = function () {
-		var self = this,
-			data = self._rawData,
-			output = data.head.vars.map( this._encodeCsv ).join( ',' ) + '\n';
-
-		output = this._processData( data, function ( row, out ) {
-			var rowOut = '';
-			var first = true;
-			var rowCSV;
-			for ( var rowVar in row ) {
-				if ( row[rowVar] === undefined ) {
-					rowCSV = '';
-				} else {
-					rowCSV = self._encodeCsv( row[rowVar].value );
-				}
-				if ( !first ) {
-					rowOut += ',';
-				} else {
-					first = false;
-				}
-				rowOut += rowCSV;
-			}
-			rowOut += '\n';
-			return out + rowOut;
-		}, output );
-		return output;
+		return this._getSimpleTable( ',', this._encodeCsv );
 	};
 
 	/**
@@ -369,39 +527,31 @@ wikibase.queryService.api.Sparql = ( function ( $ ) {
 	 * @return {string}
 	 */
 	SELF.prototype.getResultHTML = function () {
-		var data = this._rawData;
-		var $result = $( '<html>' );
-		var $head = $( '<head>' ).append( $( '<meta>' ).attr( 'charset', 'utf-8' ) );
-		$result.append( $head );
-		var heading = [];
-		var $table = $( '<table>' );
-		var $thead = $( '<thead>' );
-		var $tr = $( '<tr>' );
-		data.head.vars.forEach( function ( head ) {
-			$tr.append( '<th>' + head + '</th>' );
-			heading.push( head );
+		var self = this,
+			data = this._rawData,
+			columns = this._getExportColumns( data ),
+			escape = function ( value ) {
+				return value.replace( /&/g, '&amp;' )
+					.replace( />/g, '&gt;' )
+					.replace( /</g, '&lt;' );
+			},
+			html = '<html><head><meta charset="utf-8"></head><body><table><thead><tr>';
+
+		columns.forEach( function ( column ) {
+			html += '<th>' + escape( column.name ) + '</th>';
 		} );
-		$thead.append( $tr );
-		$table.append( $thead );
-		var $tbody = $( '<tbody>' );
-		data.results.bindings.forEach( function ( result ) {
-			$tr = $( '<tr>' );
-			for ( var head in heading ) {
-				if ( result[heading[head]] ) {
-					var value = result[heading[head]].value.replace( /&/g, '&amp;' )
-						.replace( />/g, '&gt;' )
-						.replace( /</g, '&lt;' );
-					$tr.append( '<td>' + value + '</td>' );
-				} else {
-					$tr.append( '<td></td>' );
-				}
-			}
-			$tbody.append( $tr );
+		html += '</tr></thead><tbody>';
+
+		data.results.bindings.forEach( function ( row ) {
+			html += '<tr>';
+			columns.forEach( function ( column ) {
+				var value = self._getSimpleExportValue( row, column );
+				html += '<td>' + ( value === undefined ? '' : escape( value ) ) + '</td>';
+			} );
+			html += '</tr>';
 		} );
-		$table.append( $tbody );
-		var $body = $( '<body>' ).append( $table );
-		$result.append( $body );
-		return $result.prop( 'outerHTML' );
+
+		return html + '</tbody></table></body></html>';
 	};
 
 	/**
@@ -410,27 +560,60 @@ wikibase.queryService.api.Sparql = ( function ( $ ) {
 	 * @return {string}
 	 */
 	SELF.prototype.getResultAsJson = function () {
-		var output = [],
-			data = this._rawData;
+		var self = this,
+			data = this._rawData,
+			columns = this._getExportColumns( data );
 
-		output = this._processData( data, function ( row, out ) {
-			var extractRow = {};
-			for ( var rowVar in row ) {
-				extractRow[rowVar] = ( row[rowVar] || {} ).value;
-			}
-			out.push( extractRow );
-			return out;
-		}, output );
-		return JSON.stringify( output );
+		return JSON.stringify( data.results.bindings.map( function ( row ) {
+			var values = {};
+			columns.forEach( function ( column ) {
+				values[ column.name ] = self._getSimpleExportValue( row, column );
+			} );
+			return values;
+		} ) );
 	};
 
 	/**
-	 * Get the result of the submitted query as raw JSON
+	 * Get the result of the submitted query as raw JSON (SPARQL query results JSON format),
+	 * with the precision and calendar model of time values as additional variables.
 	 *
 	 * @return {string}
 	 */
 	SELF.prototype.getResultAsAllJson = function () {
-		return JSON.stringify( this._rawData );
+		var self = this,
+			data = this._rawData,
+			columns;
+
+		if ( !data.head || !data.head.vars || !data.results ) {
+			return JSON.stringify( data );
+		}
+
+		columns = this._getExportColumns( data );
+
+		return JSON.stringify( $.extend( {}, data, {
+			head: $.extend( {}, data.head, {
+				vars: columns.map( function ( column ) {
+					return column.name;
+				} )
+			} ),
+			results: $.extend( {}, data.results, {
+				bindings: data.results.bindings.map( function ( row ) {
+					var bindings = {};
+					columns.forEach( function ( column ) {
+						var binding = self._getExportBinding( row, column );
+						if ( binding && binding.wikibaseTime ) {
+							// added for display, given as the additional variables
+							binding = $.extend( {}, binding );
+							delete binding.wikibaseTime;
+						}
+						if ( binding ) {
+							bindings[ column.name ] = binding;
+						}
+					} );
+					return bindings;
+				} )
+			} )
+		} ) );
 	};
 
 	/**
@@ -472,30 +655,18 @@ wikibase.queryService.api.Sparql = ( function ( $ ) {
 	SELF.prototype.getSparqlTsv = function () {
 		var self = this,
 			data = this._rawData,
-			output = data.head.vars.map( function ( vname ) {
-				return '?' + vname;
+			columns = this._getExportColumns( data ),
+			output = columns.map( function ( column ) {
+				return '?' + column.name;
 			} ).join( '\t' ) + '\n';
 
-		output = this._processData( data, function ( row, out ) {
-			var rowOut = '';
-			var first = true;
-			var rowTSV;
-			for ( var rowVar in row ) {
-				if ( row[rowVar] === undefined ) {
-					rowTSV = '';
-				} else {
-					rowTSV = self._renderValueTSV( row[rowVar] );
-				}
-				if ( !first ) {
-					rowOut += '\t';
-				} else {
-					first = false;
-				}
-				rowOut += rowTSV;
-			}
-			rowOut += '\n';
-			return out + rowOut;
-		}, output );
+		data.results.bindings.forEach( function ( row ) {
+			output += columns.map( function ( column ) {
+				var binding = self._getExportBinding( row, column );
+				return binding ? self._renderValueTSV( binding ) : '';
+			} ).join( '\t' ) + '\n';
+		} );
+
 		return output;
 	};
 
@@ -505,30 +676,9 @@ wikibase.queryService.api.Sparql = ( function ( $ ) {
 	 * @return {string}
 	 */
 	SELF.prototype.getSimpleTsv = function () {
-		var data = this._rawData,
-			output = data.head.vars.join( '\t' ) + '\n';
-
-		output = this._processData( data, function ( row, out ) {
-			var rowOut = '';
-			var first = true;
-			var rowTSV;
-			for ( var rowVar in row ) {
-				if ( row[rowVar] === undefined ) {
-					rowTSV = '';
-				} else {
-					rowTSV = row[rowVar].value.replace( /\t/g, '' );
-				}
-				if ( !first ) {
-					rowOut += '\t';
-				} else {
-					first = false;
-				}
-				rowOut += rowTSV;
-			}
-			rowOut += '\n';
-			return out + rowOut;
-		}, output );
-		return output;
+		return this._getSimpleTable( '\t', function ( value ) {
+			return value.replace( /\t/g, '' );
+		} );
 	};
 
 	/**

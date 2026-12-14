@@ -66,6 +66,13 @@
 			} );
 		}
 
+		if ( config.rdfBaseUri ) {
+			wb.RdfNamespaces.setBaseUri( config.rdfBaseUri );
+		}
+		if ( config.prefixes ) {
+			wb.RdfNamespaces.addPrefixes( config.prefixes );
+		}
+
 		setBrand( lang );
 		setLogoutLink();
 		wb.ui.resultBrowser.helper.FormatterHelper.initMoment();
@@ -83,7 +90,7 @@
 				config.location.root,
 				config.location.index
 			),
-			shortenApi = new wb.api.UrlShortener( config.api.urlShortener ),
+			shortenApi = new wb.api.UrlShortener( config.api.urlShortener, config.api.urlShortenerProxy ),
 			languageSelector = new wb.ui.i18n.LanguageSelector( $( '.uls-trigger' ), api, lang );
 
 		setExamplesHelpLink( querySamplesApi.getExamplesPageUrl() );
@@ -94,10 +101,6 @@
 		var rdfHint = new wb.ui.editor.hint.Rdf( api ),
 			rdfTooltip = new wb.ui.editor.tooltip.Rdf( tooltipRepository ),
 			editor = new wb.ui.editor.Editor( rdfHint, null, rdfTooltip, { focus: isTopWindow } );
-
-		if ( config.prefixes ) {
-			wb.RdfNamespaces.addPrefixes( config.prefixes );
-		}
 
 		function afterLanguageChange() {
 			editor.updatePlaceholder();

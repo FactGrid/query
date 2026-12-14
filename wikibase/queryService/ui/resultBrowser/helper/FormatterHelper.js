@@ -10,6 +10,11 @@ wikibase.queryService.ui.resultBrowser.helper.FormatterHelper = ( function ( $, 
 	var COMMONS_FILE_PATH = 'http://commons.wikimedia.org/wiki/special:filepath/',
 		COMMONS_FILE_PATH_MEDIAVIEWER = 'https://commons.wikimedia.org/wiki/File:{FILENAME}',
 		DATATYPE_DATETIME = 'http://www.w3.org/2001/XMLSchema#dateTime',
+		DATATYPE_WKT = 'http://www.opengis.net/ont/geosparql#wktLiteral',
+		CALENDAR_GREGORIAN = 'http://www.wikidata.org/entity/Q1985727',
+		CALENDAR_JULIAN = 'http://www.wikidata.org/entity/Q1985786',
+		GLOBE_EARTH = 'http://www.wikidata.org/entity/Q2',
+		PRECISION_DAY = 11,
 		TYPE_URI = 'uri',
 		DATATYPE_STRING = 'http://www.w3.org/2001/XMLSchema#string',
 		DATATYPE_MATHML = 'http://www.w3.org/1998/Math/MathML';
@@ -184,9 +189,16 @@ wikibase.queryService.ui.resultBrowser.helper.FormatterHelper = ( function ( $, 
 				if ( !title ) {
 					title = wikibase.queryService.ui.i18n.getMessage( 'wdqs-app-result-formatter-title-datetime', 'Raw ISO timestamp' );
 				}
-				var $dateLabel = $( '<span>' ).text( this._formatDate( value ) );
-				$dateLabel.attr( 'title', title + ': ' + value );
-				$html.append( $dateLabel );
+				$html.append( this._formatDateTimeValue( value, data.wikibaseTime, title ) );
+				break;
+
+			case DATATYPE_WKT:
+				var $coordinates = this._formatCoordinateValue( value, title );
+				if ( $coordinates ) {
+					$html.append( $coordinates );
+					break;
+				}
+				$html.append( $( '<span>' ).text( value ).attr( 'title', title + ': ' + value ) );
 				break;
 
 			case DATATYPE_MATHML:
@@ -244,6 +256,298 @@ wikibase.queryService.ui.resultBrowser.helper.FormatterHelper = ( function ( $, 
 		}
 
 		return formatted;
+	};
+
+	/**
+	 * Format a time value, taking its Wikibase precision and calendar model into account.
+	 *
+	 * @param {string} dateTime xsd:dateTime value as returned by the query service
+	 * @param {Object} [timeInfo] {precision: number, calendar: string|null} of the value
+	 * @param {string} title
+	 * @return {jQuery}
+	 * @private
+	 */
+	SELF.prototype._formatDateTimeValue = function ( dateTime, timeInfo, title ) {
+		var precision = timeInfo && typeof timeInfo.precision === 'number' ? timeInfo.precision : null,
+			calendar = timeInfo && timeInfo.calendar || null,
+			calendarName = this.getCalendarName( calendar ),
+			tooltip = title + ': ' + dateTime,
+			$time = $( '<span>' ).addClass( 'wdqs-time' ),
+			formatted = precision === null ? null : this.formatTime( dateTime, precision, calendar );
+
+		if ( formatted === null ) {
+			formatted = this._formatDate( dateTime );
+		}
+		$time.append( $( '<span>' ).text( formatted ) );
+
+		if ( calendar ) {
+			tooltip += '\n' + ( calendarName ? calendarName.long : calendar );
+			if ( calendar === CALENDAR_JULIAN && precision !== null && precision >= PRECISION_DAY ) {
+				tooltip += ' (= ' + this.formatTime( dateTime, precision, CALENDAR_GREGORIAN ) + ' ' +
+					this.getCalendarName( CALENDAR_GREGORIAN ).short + ')';
+			}
+			$time.append(
+				$( '<sup>' )
+					.addClass( 'wdqs-time-calendar' )
+					.addClass( calendar === CALENDAR_JULIAN ? 'wdqs-time-calendar-julian' : '' )
+					.text( calendarName ? calendarName.short : this.abbreviateUri( calendar ) )
+			);
+		}
+
+		return $time.attr( 'title', tooltip );
+	};
+
+	/**
+	 * Get the short and long display names of a calendar model.
+	 *
+	 * @param {string|null} calendar calendar model URI
+	 * @return {{short: string, long: string}|null}
+	 */
+	SELF.prototype.getCalendarName = function ( calendar ) {
+		var getMessage = wikibase.queryService.ui.i18n.getMessage;
+
+		switch ( calendar ) {
+			case CALENDAR_GREGORIAN:
+				return {
+					short: getMessage( 'wdqs-app-result-formatter-calendar-gregorian', 'Greg.' ),
+					long: getMessage( 'wdqs-app-result-formatter-calendar-gregorian-title', 'Gregorian calendar' )
+				};
+			case CALENDAR_JULIAN:
+				return {
+					short: getMessage( 'wdqs-app-result-formatter-calendar-julian', 'Jul.' ),
+					long: getMessage( 'wdqs-app-result-formatter-calendar-julian-title', 'Julian calendar' )
+				};
+		}
+
+		return null;
+	};
+
+	/**
+	 * Parse an xsd:dateTime value. Years use the astronomical numbering of the query service
+	 * (year 0 is 1 BCE, -1 is 2 BCE).
+	 *
+	 * @param {string} dateTime
+	 * @return {{year: number, month: number, day: number, hour: number, minute: number, second: number}|null}
+	 */
+	SELF.prototype.parseTimestamp = function ( dateTime ) {
+		var match = /^([+-]?)(\d+)-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?$/
+			.exec( String( dateTime ).trim() );
+
+		if ( !match ) {
+			return null;
+		}
+
+		return {
+			year: ( match[1] === '-' ? -1 : 1 ) * parseInt( match[2], 10 ),
+			month: parseInt( match[3], 10 ),
+			day: parseInt( match[4], 10 ),
+			hour: parseInt( match[5] || '0', 10 ),
+			minute: parseInt( match[6] || '0', 10 ),
+			second: parseInt( match[7] || '0', 10 )
+		};
+	};
+
+	/**
+	 * Convert a date of the proleptic Gregorian calendar to the Julian calendar.
+	 *
+	 * @param {number} year astronomical year
+	 * @param {number} month
+	 * @param {number} day
+	 * @return {{year: number, month: number, day: number}}
+	 */
+	SELF.prototype.gregorianToJulian = function ( year, month, day ) {
+		var a = Math.floor( ( 14 - month ) / 12 ),
+			y = year + 4800 - a,
+			m = month + 12 * a - 3,
+			julianDay = day + Math.floor( ( 153 * m + 2 ) / 5 ) + 365 * y +
+				Math.floor( y / 4 ) - Math.floor( y / 100 ) + Math.floor( y / 400 ) - 32045,
+			c = julianDay + 32082,
+			d = Math.floor( ( 4 * c + 3 ) / 1461 ),
+			e = c - Math.floor( 1461 * d / 4 ),
+			n = Math.floor( ( 5 * e + 2 ) / 153 );
+
+		return {
+			year: d - 4800 + Math.floor( n / 10 ),
+			month: n + 3 - 12 * Math.floor( n / 10 ),
+			day: e - Math.floor( ( 153 * n + 2 ) / 5 ) + 1
+		};
+	};
+
+	/**
+	 * Format a time value with the given Wikibase precision, like Wikibase does:
+	 * e.g. "1750" for precision year, "1750s" for decade, "18. century" for century.
+	 *
+	 * Dates of the Julian calendar with a precision of day or better are converted
+	 * to the Gregorian calendar by the query service; they are converted back here,
+	 * so that the date is shown as it was entered.
+	 *
+	 * @param {string} dateTime xsd:dateTime value as returned by the query service
+	 * @param {number} precision Wikibase time precision (0 = 1 billion years … 9 = year … 11 = day … 14 = second)
+	 * @param {string|null} [calendar] calendar model URI
+	 * @return {string|null} null if the value cannot be parsed
+	 */
+	SELF.prototype.formatTime = function ( dateTime, precision, calendar ) {
+		var getMessage = wikibase.queryService.ui.i18n.getMessage,
+			time = this.parseTimestamp( dateTime ),
+			isBce,
+			year,
+			formatted,
+			magnitude,
+			number;
+
+		if ( !time || typeof precision !== 'number' || isNaN( precision ) ) {
+			return null;
+		}
+
+		if ( calendar === CALENDAR_JULIAN && precision >= PRECISION_DAY ) {
+			$.extend( time, this.gregorianToJulian( time.year, time.month, time.day ) );
+		}
+
+		isBce = time.year <= 0;
+		year = isBce ? 1 - time.year : time.year;
+
+		if ( precision >= PRECISION_DAY ) {
+			formatted = this._formatDayAndTime( time, year, precision );
+		} else if ( precision === 10 ) {
+			formatted = this._formatWithMoment( time, 'MMMM' ) + ' ' + year;
+		} else if ( precision === 9 ) {
+			formatted = String( year );
+		} else if ( precision === 8 ) {
+			formatted = getMessage( 'wdqs-app-result-formatter-time-decade', '$1s',
+				[ String( Math.floor( year / 10 ) * 10 ) ] );
+		} else if ( precision === 7 ) {
+			formatted = getMessage( 'wdqs-app-result-formatter-time-century', '$1. century',
+				[ String( Math.ceil( year / 100 ) ) ] );
+		} else if ( precision === 6 ) {
+			formatted = getMessage( 'wdqs-app-result-formatter-time-millennium', '$1. millennium',
+				[ String( Math.ceil( year / 1000 ) ) ] );
+		} else {
+			// 10,000 years and less precise
+			magnitude = Math.pow( 10, 9 - Math.max( 0, precision ) );
+			number = Math.max( 1, Math.round( year / magnitude ) ) * magnitude;
+			if ( number >= 1e9 ) {
+				formatted = getMessage( 'wdqs-app-result-formatter-time-billion-years', '$1 billion years',
+					[ String( number / 1e9 ) ] );
+			} else if ( number >= 1e6 ) {
+				formatted = getMessage( 'wdqs-app-result-formatter-time-million-years', '$1 million years',
+					[ String( number / 1e6 ) ] );
+			} else {
+				formatted = getMessage( 'wdqs-app-result-formatter-time-years', '$1 years', [ String( number ) ] );
+			}
+			if ( !isBce ) {
+				formatted = getMessage( 'wdqs-app-result-formatter-time-ce', '$1 CE', [ formatted ] );
+			}
+		}
+
+		if ( isBce ) {
+			formatted = getMessage( 'wdqs-app-result-formatter-time-bce', '$1 BCE', [ formatted ] );
+		}
+
+		return formatted;
+	};
+
+	/**
+	 * @param {Object} time as returned by parseTimestamp()
+	 * @param {number} year year to display (positive)
+	 * @param {number} precision 11 (day) or more precise
+	 * @return {string}
+	 * @private
+	 */
+	SELF.prototype._formatDayAndTime = function ( time, year, precision ) {
+		var format = moment.localeData().longDateFormat( 'LL' ) || 'D MMMM YYYY';
+
+		// moment can only format years 0–9999 and would pad them to four digits
+		format = format.replace( /Y+/, '[' + year + ']' );
+
+		if ( precision >= 14 ) {
+			format += ' ' + moment.localeData().longDateFormat( 'LTS' );
+		} else if ( precision >= 12 ) {
+			format += ' ' + moment.localeData().longDateFormat( 'LT' );
+		}
+
+		return this._formatWithMoment( time, format );
+	};
+
+	/**
+	 * Format day, month and time of the given time with moment, without its year.
+	 *
+	 * @param {Object} time as returned by parseTimestamp()
+	 * @param {string} format moment format, must not contain year tokens
+	 * @return {string}
+	 * @private
+	 */
+	SELF.prototype._formatWithMoment = function ( time, format ) {
+		// use a leap year, so that 29 February is valid
+		return moment.utc( [ 2000, time.month - 1, time.day, time.hour, time.minute, time.second ] )
+			.format( format );
+	};
+
+	/**
+	 * Parse a WKT point literal, e.g. "Point(13.38 52.52)" or "<http://www.wikidata.org/entity/Q405> Point(10 20)".
+	 *
+	 * @param {string} wkt
+	 * @return {{latitude: string, longitude: string, globe: string|null}|null}
+	 */
+	SELF.prototype.parseWktPoint = function ( wkt ) {
+		var number = '([-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?)',
+			match = new RegExp( '^\\s*(?:<([^>]*)>\\s*)?POINT\\s*\\(\\s*' + number + '\\s+' + number + '\\s*\\)\\s*$', 'i' )
+				.exec( String( wkt ) );
+
+		if ( !match ) {
+			return null;
+		}
+
+		return {
+			globe: match[1] || null,
+			longitude: match[2],
+			latitude: match[3]
+		};
+	};
+
+	/**
+	 * Format a WKT point as "latitude, longitude".
+	 * WKT uses the order "longitude latitude", which is unusual for human readers.
+	 *
+	 * @param {string} wkt
+	 * @return {string|null} null if the value is not a WKT point
+	 */
+	SELF.prototype.formatCoordinates = function ( wkt ) {
+		var point = this.parseWktPoint( wkt ),
+			formatted;
+
+		if ( !point ) {
+			return null;
+		}
+
+		formatted = point.latitude + ', ' + point.longitude;
+		if ( point.globe && point.globe !== GLOBE_EARTH ) {
+			formatted += ' (' + this.abbreviateUri( point.globe ) + ')';
+		}
+
+		return formatted;
+	};
+
+	/**
+	 * @param {string} wkt
+	 * @param {string} title
+	 * @return {jQuery|null}
+	 * @private
+	 */
+	SELF.prototype._formatCoordinateValue = function ( wkt, title ) {
+		var formatted = this.formatCoordinates( wkt );
+
+		if ( formatted === null ) {
+			return null;
+		}
+
+		return $( '<span>' )
+			.addClass( 'wdqs-coordinates' )
+			.text( formatted )
+			.attr( 'title', ( title ? title + ': ' : '' ) + wkt + '\n' +
+				wikibase.queryService.ui.i18n.getMessage(
+					'wdqs-app-result-formatter-coordinates-order',
+					'Latitude, longitude'
+				) );
 	};
 
 	/**

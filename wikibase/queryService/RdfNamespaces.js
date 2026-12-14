@@ -5,27 +5,65 @@ wikibase.queryService.RdfNamespaces = {};
 ( function ( $, RdfNamespaces ) {
 	'use strict';
 
+	/**
+	 * Default base URI of the Wikibase instance's RDF data (concept base URI without "entity/").
+	 * Can be changed with RdfNamespaces.setBaseUri(), e.g. via the "rdfBaseUri" config setting.
+	 */
+	var DEFAULT_BASE_URI = 'http://www.wikidata.org/';
+
+	/**
+	 * Paths of the Wikibase specific namespaces relative to the base URI.
+	 */
+	var WIKIBASE_NAMESPACE_PATHS = {
+		wd: 'entity/',
+		wdt: 'prop/direct/',
+		wdtn: 'prop/direct-normalized/',
+		wds: 'entity/statement/',
+		p: 'prop/',
+		wdref: 'reference/',
+		wdv: 'value/',
+		ps: 'prop/statement/',
+		psv: 'prop/statement/value/',
+		psn: 'prop/statement/value-normalized/',
+		pq: 'prop/qualifier/',
+		pqv: 'prop/qualifier/value/',
+		pqn: 'prop/qualifier/value-normalized/',
+		pr: 'prop/reference/',
+		prv: 'prop/reference/value/',
+		prn: 'prop/reference/value-normalized/',
+		wdno: 'prop/novalue/',
+		wdata: 'wiki/Special:EntityData/'
+	};
+
+	/**
+	 * Namespaces (by prefix) whose URIs identify an entity of the given type.
+	 */
+	var ENTITY_TYPE_PREFIXES = {
+		wdt: 'property',
+		wdtn: 'property',
+		p: 'property',
+		wdno: 'property',
+		ps: 'property',
+		psv: 'property',
+		psn: 'property',
+		pq: 'property',
+		pqv: 'property',
+		pqn: 'property',
+		pr: 'property',
+		prv: 'property',
+		prn: 'property',
+		wdata: 'item',
+		wd: 'item'
+	};
+
+	/**
+	 * Prefixes that are known to the query service and don't need to be declared.
+	 */
+	var STANDARD_PREFIX_NAMES = [ 'wd', 'wdt', 'wikibase', 'p', 'ps', 'pq', 'pr', 'prov', 'rdfs', 'bd' ];
+
 	RdfNamespaces.NAMESPACE_SHORTCUTS = {
 		Wikidata: {
-			wikibase: 'http://wikiba.se/ontology#',
-			wd: 'http://www.wikidata.org/entity/',
-			wdt: 'http://www.wikidata.org/prop/direct/',
-			wdtn: 'http://www.wikidata.org/prop/direct-normalized/',
-			wds: 'http://www.wikidata.org/entity/statement/',
-			p: 'http://www.wikidata.org/prop/',
-			wdref: 'http://www.wikidata.org/reference/',
-			wdv: 'http://www.wikidata.org/value/',
-			ps: 'http://www.wikidata.org/prop/statement/',
-			psv: 'http://www.wikidata.org/prop/statement/value/',
-			psn: 'http://www.wikidata.org/prop/statement/value-normalized/',
-			pq: 'http://www.wikidata.org/prop/qualifier/',
-			pqv: 'http://www.wikidata.org/prop/qualifier/value/',
-			pqn: 'http://www.wikidata.org/prop/qualifier/value-normalized/',
-			pr: 'http://www.wikidata.org/prop/reference/',
-			prv: 'http://www.wikidata.org/prop/reference/value/',
-			prn: 'http://www.wikidata.org/prop/reference/value-normalized/',
-			wdno: 'http://www.wikidata.org/prop/novalue/',
-			wdata: 'http://www.wikidata.org/wiki/Special:EntityData/'
+			wikibase: 'http://wikiba.se/ontology#'
 		},
 		W3C: {
 			rdfs: 'http://www.w3.org/2000/01/rdf-schema#',
@@ -50,39 +88,125 @@ wikibase.queryService.RdfNamespaces = {};
 		}
 	};
 
-	RdfNamespaces.ENTITY_TYPES = {
-		'http://www.wikidata.org/prop/direct/': 'property',
-		'http://www.wikidata.org/prop/direct-normalized/': 'property',
-		'http://www.wikidata.org/prop/': 'property',
-		'http://www.wikidata.org/prop/novalue/': 'property',
-		'http://www.wikidata.org/prop/statement/': 'property',
-		'http://www.wikidata.org/prop/statement/value/': 'property',
-		'http://www.wikidata.org/prop/statement/value-normalized/': 'property',
-		'http://www.wikidata.org/prop/qualifier/': 'property',
-		'http://www.wikidata.org/prop/qualifier/value/': 'property',
-		'http://www.wikidata.org/prop/qualifier/value-normalized/': 'property',
-		'http://www.wikidata.org/prop/reference/': 'property',
-		'http://www.wikidata.org/prop/reference/value/': 'property',
-		'http://www.wikidata.org/prop/reference/value-normalized/': 'property',
-		'http://www.wikidata.org/wiki/Special:EntityData/': 'item',
-		'http://www.wikidata.org/entity/': 'item'
+	RdfNamespaces.ENTITY_TYPES = {};
+
+	RdfNamespaces.ALL_PREFIXES = {};
+
+	RdfNamespaces.STANDARD_PREFIXES = {};
+
+	/**
+	 * @property {string}
+	 * @private
+	 */
+	RdfNamespaces._baseUri = null;
+
+	/**
+	 * Replace all keys of an object in place, so that references held elsewhere stay valid.
+	 *
+	 * @private
+	 */
+	function replaceContent( target, source ) {
+		Object.keys( target ).forEach( function ( key ) {
+			delete target[ key ];
+		} );
+		$.extend( target, source );
+	}
+
+	/**
+	 * Set the base URI of the Wikibase RDF namespaces (e.g. 'https://database.factgrid.de/').
+	 * All Wikibase specific namespaces (wd:, wdt:, p:, ps:, pq:, pr:, …) are derived from it.
+	 * Additional prefixes added with addPrefixes() must be added after calling this method.
+	 *
+	 * @param {string} baseUri
+	 */
+	RdfNamespaces.setBaseUri = function ( baseUri ) {
+		var wikibaseNamespaces = { wikibase: 'http://wikiba.se/ontology#' },
+			entityTypes = {},
+			allPrefixes = {},
+			standardPrefixes = {};
+
+		baseUri = baseUri || DEFAULT_BASE_URI;
+		if ( !/\/$/.test( baseUri ) ) {
+			baseUri += '/';
+		}
+		RdfNamespaces._baseUri = baseUri;
+
+		$.each( WIKIBASE_NAMESPACE_PATHS, function ( prefix, path ) {
+			wikibaseNamespaces[ prefix ] = baseUri + path;
+		} );
+		replaceContent( RdfNamespaces.NAMESPACE_SHORTCUTS.Wikidata, wikibaseNamespaces );
+
+		$.each( ENTITY_TYPE_PREFIXES, function ( prefix, type ) {
+			entityTypes[ wikibaseNamespaces[ prefix ] ] = type;
+		} );
+		replaceContent( RdfNamespaces.ENTITY_TYPES, entityTypes );
+
+		$.each( RdfNamespaces.NAMESPACE_SHORTCUTS, function ( category, namespaces ) {
+			$.extend( allPrefixes, namespaces );
+		} );
+		replaceContent( RdfNamespaces.ALL_PREFIXES, allPrefixes );
+
+		STANDARD_PREFIX_NAMES.forEach( function ( prefix ) {
+			standardPrefixes[ prefix ] = 'PREFIX ' + prefix + ': <' + allPrefixes[ prefix ] + '>';
+		} );
+		replaceContent( RdfNamespaces.STANDARD_PREFIXES, standardPrefixes );
 	};
 
-	RdfNamespaces.ALL_PREFIXES = $.map( RdfNamespaces.NAMESPACE_SHORTCUTS, function ( n ) {
-		return n;
-	} ).reduce( function ( p, v, i ) {
-		return $.extend( p, v );
-	}, {} );
+	/**
+	 * @return {string} the base URI of the Wikibase RDF namespaces
+	 */
+	RdfNamespaces.getBaseUri = function () {
+		return RdfNamespaces._baseUri;
+	};
 
-	RdfNamespaces.STANDARD_PREFIXES = {
-		wd: 'PREFIX wd: <http://www.wikidata.org/entity/>',
-		wdt: 'PREFIX wdt: <http://www.wikidata.org/prop/direct/>',
-		wikibase: 'PREFIX wikibase: <http://wikiba.se/ontology#>',
-		p: 'PREFIX p: <http://www.wikidata.org/prop/>',
-		ps: 'PREFIX ps: <http://www.wikidata.org/prop/statement/>',
-		pq: 'PREFIX pq: <http://www.wikidata.org/prop/qualifier/>',
-		rdfs: 'PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>',
-		bd: 'PREFIX bd: <http://www.bigdata.com/rdf#>'
+	/**
+	 * Get the namespace URI of a Wikibase or other well-known prefix, e.g. getNamespace( 'pq' ).
+	 *
+	 * @param {string} prefix
+	 * @return {string|undefined}
+	 */
+	RdfNamespaces.getNamespace = function ( prefix ) {
+		return RdfNamespaces.ALL_PREFIXES[ prefix ];
+	};
+
+	/**
+	 * Get the full URI of an entity in a Wikibase namespace, e.g. getUri( 'pq', 'P47' ).
+	 *
+	 * @param {string} prefix
+	 * @param {string} id
+	 * @return {string}
+	 */
+	RdfNamespaces.getUri = function ( prefix, id ) {
+		return RdfNamespaces.ALL_PREFIXES[ prefix ] + id;
+	};
+
+	/**
+	 * Split a Wikibase property URI into its namespace prefix and property ID.
+	 * Only the Wikibase namespaces (wdt:, p:, ps:, psv:, pq:, pqv:, pr:, prv:, …) are considered.
+	 *
+	 * @param {string} uri
+	 * @return {{prefix: string, id: string}|null}
+	 */
+	RdfNamespaces.parsePropertyUri = function ( uri ) {
+		var result = null,
+			namespaces = RdfNamespaces.NAMESPACE_SHORTCUTS.Wikidata;
+
+		if ( typeof uri !== 'string' ) {
+			return null;
+		}
+
+		$.each( namespaces, function ( prefix, namespace ) {
+			if ( ENTITY_TYPE_PREFIXES[ prefix ] !== 'property' || uri.indexOf( namespace ) !== 0 ) {
+				return;
+			}
+			var id = uri.slice( namespace.length );
+			if ( /^P\d+$/.test( id ) ) {
+				result = { prefix: prefix, id: id };
+				return false;
+			}
+		} );
+
+		return result;
 	};
 
 	RdfNamespaces.addPrefixes = function ( prefixes ) {
@@ -98,5 +222,7 @@ wikibase.queryService.RdfNamespaces = {};
 		} );
 		return prefixes;
 	};
+
+	RdfNamespaces.setBaseUri( DEFAULT_BASE_URI );
 
 } )( jQuery, wikibase.queryService.RdfNamespaces );

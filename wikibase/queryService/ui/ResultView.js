@@ -309,8 +309,10 @@ wikibase.queryService.ui.ResultView = ( function ( $, download, window ) {
 
 		this._sparqlApi.query( query )
 			.done( function () {
-				self._handleQueryResult();
-				deferred.resolve();
+				self._resolveTimeValues( query ).done( function () {
+					self._handleQueryResult();
+					deferred.resolve();
+				} );
 			} )
 			.fail( function () {
 				var error = self._handleQueryError();
@@ -326,6 +328,7 @@ wikibase.queryService.ui.ResultView = ( function ( $, download, window ) {
 	SELF.prototype.cancel = function () {
 		var request = this._sparqlApi.getRequest();
 		request.abort();
+		this._timeValueResolution = null;
 
 		this._actionBar.show( 'wdqs-action-stop-query', '', 'default', false );
 
@@ -359,17 +362,56 @@ wikibase.queryService.ui.ResultView = ( function ( $, download, window ) {
 		$( '#query-error' ).hide();
 		this._actionBar.hide();
 
-		this._sparqlApi.query( this._sparqlQuery.getQueryString(), PREVIEW_TIMEOUT )
+		var previewQuery = this._sparqlQuery.getQueryString();
+		this._sparqlApi.query( previewQuery, PREVIEW_TIMEOUT )
 			.done( function () {
-				self._handleQueryResult();
-				deferred.resolve();
-				window.setTimeout( function () {
-					self._actionBar.show( 'wdqs-action-preview', '', 'default' );
-				}, 200 );
+				self._resolveTimeValues( previewQuery ).done( function () {
+					self._handleQueryResult();
+					deferred.resolve();
+					window.setTimeout( function () {
+						self._actionBar.show( 'wdqs-action-preview', '', 'default' );
+					}, 200 );
+				} );
 			} )
 			.fail( function () {
 				deferred.reject();
 			} );
+
+		return deferred.promise();
+	};
+
+	/**
+	 * Look up precision and calendar model of the time values in the current result,
+	 * so that they can be displayed with the right precision and calendar.
+	 * The returned promise is resolved when done, but not if the query was cancelled
+	 * or another query was started in the meantime.
+	 *
+	 * @private
+	 * @param {string} query
+	 * @return {jQuery.Promise}
+	 */
+	SELF.prototype._resolveTimeValues = function ( query ) {
+		var self = this,
+			deferred = $.Deferred(),
+			data = this._sparqlApi.getResultRawData(),
+			resolution = {},
+			resolver;
+
+		this._timeValueResolution = resolution;
+
+		resolver = new wikibase.queryService.ui.resultBrowser.helper.TimeValueResolver(
+			this._sparqlApi.getServiceUri()
+		);
+		if ( resolver.getTimeVariables( data ).length > 0 ) {
+			this._actionBar.show( 'wdqs-action-resolve-time-values', '', 'info', 100 );
+		}
+
+		resolver.resolve( query, data ).always( function () {
+			if ( self._timeValueResolution === resolution ) {
+				self._timeValueResolution = null;
+				deferred.resolve();
+			}
+		} );
 
 		return deferred.promise();
 	};

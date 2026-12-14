@@ -462,6 +462,10 @@ iframe.shortUrl {
 div.shortUrl {
 	height: 40px;
 	width: 250px;
+
+	input.shortUrl {
+		width: 100%;
+	}
 }
 
 .dropdown-menu {
@@ -960,6 +964,25 @@ div.jqcloud {
 						margin: 0 6px 0 0;
 						text-decoration: none;
 					}
+
+					/* qualifier and reference rows belong to the statement row above them */
+					.query-helper-row-qualifier,
+					.query-helper-row-reference {
+						& > td:first-child {
+							padding-inline-start: 18px;
+						}
+					}
+
+					.query-helper-role {
+						color: @color-subtle;
+						font-size: 0.85em;
+						white-space: nowrap;
+
+						.fa {
+							font-size: 1em;
+							margin: 0 2px 0 0;
+						}
+					}
 				}
 
 				.query-helper-limit-section {
@@ -1101,4 +1124,18 @@ div.jqcloud {
 
 .ekko-lightbox-nav-overlay a span {
 	padding: 0;
+}
+
+/*
+	Precision and calendar of time values in query results
+*/
+.wdqs-time-calendar {
+	color: @color-subtle;
+	font-size: 0.7em;
+	margin-inline-start: 0.2em;
+}
+
+.wdqs-time-calendar-julian {
+	color: @color-notice;
+	font-weight: bold;
 }
